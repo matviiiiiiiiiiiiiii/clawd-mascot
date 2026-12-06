@@ -89,6 +89,13 @@ const COLUMNS = 36
 // Body cells at that width (less the frame): the width he is drawn 2x at.
 const BASE_BODY = COLUMNS - 2
 
+// Rows from the pane's top to its bottom edge, short enough never to scroll.
+const stageRows = (windowRows: number | undefined, bodyRows: number | undefined): number => {
+  const byWindow = (windowRows ?? 24) - CHROME_ROWS
+
+  return Math.max(4, bodyRows === undefined ? byWindow : Math.min(byWindow, bodyRows))
+}
+
 // Grows with the pane: as wide a share of it as at its narrowest, and never
 // taller than the pane's own room.
 const scaleFor = (bodyColumns: number | undefined, bodyRows: number | undefined): number => {
@@ -261,7 +268,9 @@ export const register: Register = on => {
         justifyContent="flex-end"
         // The canvas is centred on his body, so centring it centres him.
         alignItems="center"
-        height={Math.max(8, (e.viewport?.rows ?? 24) - CHROME_ROWS)}
+        // The pane's own rows: in a split pane (another tab under it) the
+        // window's rows put his feet below the pane's bottom edge, out of sight.
+        height={stageRows(e.viewport?.rows, e.props.scroll?.bodyRows)}
         gap={0}
       >
         {/* Box sizes count text cells, not pixels: leave them off and let
