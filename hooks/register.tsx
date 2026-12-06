@@ -6,8 +6,14 @@ import { H, REST, SLEEP, W, WORK } from './art'
 
 const PANE = 'mascot'
 const TITLE = 'Clawd'
-// Pixel art at a whole-number scale so the pixels stay sharp.
+// Pixel art at the narrowest pane: 2x, a 270 px drawing in COLUMNS cells.
 const SCALE = 2
+// One art pixel is W/54 = 2.5 drawing units, so a scale in steps of 0.4 keeps
+// every pixel a whole number of screen pixels: sharp at any size.
+const STEP = 0.4
+// About how tall a row of the desktop pane is, in px: caps the size so a
+// wide but short pane never makes him taller than the room he stands in.
+const ROW_PX = 17
 // A turn that ends and another that starts this soon after (a queued
 // message) keeps him typing instead of putting the laptop away and back.
 const SETTLE_MS = 2500
@@ -80,6 +86,18 @@ const welcome = async ($: Pick<CoreEngineInterface, 'session' | 'store'>) => {
 
 // As narrow as the pane gets while Clawd still fits: the drawing is 270 px.
 const COLUMNS = 36
+// Body cells at that width (less the frame): the width he is drawn 2x at.
+const BASE_BODY = COLUMNS - 2
+
+// Grows with the pane: as wide a share of it as at its narrowest, and never
+// taller than the pane's own room.
+const scaleFor = (bodyColumns: number | undefined, bodyRows: number | undefined): number => {
+  const byWidth = SCALE * Math.max(1, (bodyColumns ?? BASE_BODY) / BASE_BODY)
+  const byHeight = bodyRows === undefined ? byWidth : ((bodyRows - 1) * ROW_PX) / H
+  const s = Math.floor(Math.min(byWidth, byHeight) / STEP + 1e-6) * STEP
+
+  return Math.max(SCALE, s)
+}
 const open = ($: Pick<CoreEngineInterface, 'ui'>) => $.ui.open({ id: PANE, title: TITLE, columns: COLUMNS })
 
 // Only in a session a person is looking at (the pane was placed on a screen)
@@ -216,8 +234,9 @@ export const register: Register = on => {
       )
     }
     const { Svg } = $.ui.resolve(e)
-    const width = W * SCALE
-    const height = H * SCALE
+    const scale = scaleFor(e.props.bodyColumns, e.props.scroll?.bodyRows)
+    const width = Math.round(W * scale)
+    const height = Math.round(H * scale)
     // One element for all phases: a new phase swaps its source in place, so
     // the old picture stays until the new one is ready. A redraw within a
     // phase keeps the same source and never restarts it.
