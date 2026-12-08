@@ -2,7 +2,8 @@ import { atom, read, update } from 'claude-code'
 import type { CoreEngineInterface, Register, Timer } from 'claude-code'
 
 import type { MascotState, Phase, Shown } from '../types'
-import { H, REST, SLEEP, W, WORK } from './art'
+import { H, SLEEP, W, WORK } from './art'
+import * as P from './poses'
 
 const PANE = 'mascot'
 const TITLE = 'Clawd'
@@ -22,31 +23,89 @@ const CHROME_ROWS = 6
 
 const state = atom(
   { plugin: 'mascot', key: 'state' } as const,
-  { phase: 'sleep', since: 0, prev: null } as MascotState,
-  { shape: 'mascot-5' },
+  { phase: 'sleep', since: 0, agents: 0, intro: false, prev: null } as MascotState,
+  { shape: 'mascot-6' },
 )
 
 // Pending "put the laptop away"; a new turn cancels it.
 let settle: Timer | undefined
 
-const clip = (shown: Shown): string => {
-  if (shown.phase === 'work') return WORK
-  // At session start there is no laptop to put away.
-  if (shown.phase === 'rest' && shown.since > 0) return REST
+const LAPTOP: ReadonlySet<Phase> = new Set<Phase>(['work', 'bash'])
 
-  return SLEEP
+const typing = (agents: number, intro: boolean): string => {
+  if (agents <= 0) return intro ? WORK : P.TYPING
+  const n = Math.min(agents, 3)
+  const base =
+    n === 1 ? (intro ? P.AGENTS_IN : P.AGENTS) : n === 2 ? (intro ? P.AGENTS2_IN : P.AGENTS2) : intro ? P.AGENTS3_IN : P.AGENTS3
+  const badge = P.BADGES[String(Math.min(agents, 12))]
+
+  return badge === undefined ? base : base.replace('</svg>', `${badge}</svg>`)
+}
+
+const clip = (shown: Shown): string => {
+  switch (shown.phase) {
+    case 'work':
+      return typing(shown.agents, shown.intro)
+    case 'bash':
+      return shown.intro ? P.BASH_IN : P.BASH
+    case 'read':
+      return P.READ
+    case 'web':
+      return P.WEB
+    case 'think':
+      return P.THINK
+    case 'ask':
+      return P.ASK
+    case 'error':
+      return P.ERROR
+    // At session start there is nothing to celebrate: he just sleeps.
+    case 'rest':
+      return shown.since > 0 ? P.DONE_LAPTOP : SLEEP
+    case 'done':
+      return shown.since > 0 ? P.DONE : SLEEP
+    default:
+      return SLEEP
+  }
 }
 
 const label: Record<Phase, string> = {
   sleep: 'sleeping',
   work: 'coding…',
   rest: 'putting the laptop away',
+  read: 'reading…',
+  bash: 'in the terminal…',
+  web: 'searching the web…',
+  think: 'thinking…',
+  ask: 'waiting for you',
+  error: 'oops!',
+  done: 'done!',
+}
+
+// What Claude's own tool call shows. Subagents' calls do not move him: they
+// are the small ones.
+const poseFor = (tool: string): Phase | undefined => {
+  // Bookkeeping (the task list, the turn's wrap-up, the app's own panes) is
+  // not work he should show: it would cut in on the real pose.
+  if (/^(TodoWrite|TaskCreate|TaskUpdate|TaskList|TaskGet)$/.test(tool) || tool.startsWith('mcp__ccd_')) return undefined
+  if (/^(Read|Grep|Glob|LS|NotebookRead|ToolSearch|Skill|ListMcpResourcesTool|ReadMcpResourceTool)$/.test(tool)) return 'read'
+  if (/^(Bash|BashOutput|KillShell|Monitor|TaskStop)$/.test(tool) || tool.startsWith('mcp__terminal__')) return 'bash'
+  if (/^(WebSearch|WebFetch)$/.test(tool) || /^mcp__(Claude_Browser|claude-in-chrome|chrome-devtools)__/.test(tool)) return 'web'
+  if (/^(AskUserQuestion|ExitPlanMode)$/.test(tool)) return 'ask'
+
+  return 'work'
 }
 
 // Switch phase. One clip at a time: both are transparent, so keeping the
-// old one under the new one showed two of him at once.
-const go = async ($: Pick<CoreEngineInterface, 'state'>, phase: Phase, at: number) => {
-  await update($, state, now => (now.phase === phase ? now : { ...now, phase, since: at, prev: null }))
+// old one under the new one showed two of him at once. The laptop comes out
+// only when the phase before had none.
+const go = async ($: Pick<CoreEngineInterface, 'state'>, phase: Phase, at: number, agents?: number) => {
+  await update($, state, now => {
+    const n = agents ?? now.agents
+    if (now.phase === phase && now.agents === n) return now
+    const intro = LAPTOP.has(phase) && (now.phase === phase ? now.intro : !LAPTOP.has(now.phase))
+
+    return { ...now, phase, since: now.phase === phase ? now.since : at, agents: n, intro, prev: null }
+  })
 }
 
 const OFF_KEY = 'off'
@@ -60,7 +119,7 @@ const WELCOMED_KEY = 'welcomed-4'
 const HELP = [
   'Clawd mascot is installed.',
   '',
-  'What it is: Clawd is a little pixel mascot in a narrow panel on the right of the chat. While Claude works on your request, he takes out a laptop and types. When Claude is done, he puts the laptop away and falls asleep. He is just for fun: he changes nothing about how Claude works.',
+  'What it is: Clawd is a little pixel mascot in a narrow panel on the right of the chat. While Claude works on your request, he shows what Claude is doing: reading, typing on a laptop, the terminal, a magnifying glass for the web, a small Clawd for each helper agent. When Claude is done, he jumps for joy and falls asleep. He is just for fun: he changes nothing about how Claude works.',
   '',
   'Commands (type them in the message box, like a normal message, and press Enter):',
   '• /mascot off: hides Clawd everywhere, in this chat and in new ones, until you type /mascot on. Nothing is deleted; he just waits until you call him back.',
@@ -127,28 +186,118 @@ const welcomeWhereSeen = async (
   else pending = true
 }
 
-// Clawd keeps typing while Claude or any subagent of this session is still
-// at work; background shell commands do not count. He puts the laptop away
-// only once all of them are done, checking again while agents still run.
+// Clawd keeps working while Claude or any subagent of this session is still
+// at work; background shell commands do not count. Each running subagent is
+// a small Clawd typing beside him. He puts the laptop away only once all of
+// them are done, checking again while agents still run.
 let mainBusy = false
 const agentsRunning = async ($: Pick<CoreEngineInterface, 'agent'>) => {
   const agents = await $.agent.list().catch(() => [])
 
-  return agents.some(a => a.status === 'running')
+  return agents.filter(a => a.status === 'running').length
 }
-const settleSoon = ($: Pick<CoreEngineInterface, 'clock' | 'state' | 'agent'>) => {
+
+// A pose stays up at least this long, so quick calls one after another do
+// not make him flicker; the latest one asked for wins.
+const HOLD_MS = 1200
+// The "!" after a failed call, then back to what he was doing.
+const ERROR_MS = 1400
+let wanted: Phase | undefined
+// Poses asked for while one is held: each still gets its turn, in order.
+// Only the first and the newest wait, so he never falls far behind.
+let queue: Phase[] = []
+let hold: Timer | undefined
+let oops: Timer | undefined
+
+type Engine = Pick<CoreEngineInterface, 'clock' | 'state' | 'agent'>
+
+// Thinking, sleeping and the jump at the end give way at once.
+const YIELDS: ReadonlySet<Phase> = new Set<Phase>(['think', 'sleep', 'rest', 'done'])
+
+const drain = ($: Engine, after: number) => {
+  hold = $.clock.after(after, () => {
+    hold = undefined
+    void (async () => {
+      const next = queue.shift()
+      if (next === undefined || oops !== undefined) return
+      await go($, next, await $.clock.now())
+      if (queue.length > 0) drain($, HOLD_MS)
+    })()
+  })
+}
+
+const showNow = async ($: Engine, phase: Phase) => {
+  wanted = phase
+  if (oops !== undefined) return
+  const now = await read($, state)
+  const at = await $.clock.now()
+  const left = now.since + HOLD_MS - at
+  if (hold === undefined && (left <= 0 || now.phase === phase || YIELDS.has(now.phase))) {
+    await go($, phase, at)
+
+    return
+  }
+  if (queue[queue.length - 1] === phase || (queue.length === 0 && now.phase === phase)) return
+  queue = queue.length >= 2 ? [queue[0]!, phase] : [...queue, phase]
+  if (hold === undefined) drain($, Math.max(0, left))
+}
+
+// Calls that start together (a read and a command side by side) ask one
+// after another, each seeing where the last left him.
+let lock: Promise<void> = Promise.resolve()
+const show = ($: Engine, phase: Phase): Promise<void> => {
+  lock = lock.then(() => showNow($, phase)).catch(() => undefined)
+
+  return lock
+}
+
+const failed = async ($: Engine) => {
+  const now = await read($, state)
+  const back = wanted ?? now.phase
+  hold?.cancel()
+  hold = undefined
+  queue = []
+  oops?.cancel()
+  await go($, 'error', await $.clock.now())
+  oops = $.clock.after(ERROR_MS, () => {
+    oops = undefined
+    void (async () => {
+      if (mainBusy) await go($, wanted ?? back, await $.clock.now())
+    })()
+  })
+}
+
+// The small ones: as many as subagents run, shown while he types.
+const countAgents = async ($: Engine) => {
+  const n = await agentsRunning($)
+  const now = await read($, state)
+  if (n === now.agents) return
+  if (n > 0 && !LAPTOP.has(now.phase)) await go($, 'work', await $.clock.now(), n)
+  else await update($, state, s => (s.agents === n ? s : { ...s, agents: n }))
+}
+
+const settleSoon = ($: Engine) => {
   settle?.cancel()
   settle = $.clock.after(SETTLE_MS, () => {
     settle = undefined
     void (async () => {
       if (mainBusy) return
-      if (await agentsRunning($)) {
+      if ((await agentsRunning($)) > 0) {
+        await countAgents($)
         settleSoon($)
 
         return
       }
+      hold?.cancel()
+      hold = undefined
+      oops?.cancel()
+      oops = undefined
+      wanted = undefined
+      queue = []
       const now = await read($, state)
-      if (now.phase === 'work') await go($, 'rest', await $.clock.now())
+      if (now.phase === 'sleep' || now.phase === 'rest' || now.phase === 'done') return
+      await update($, state, s => ({ ...s, agents: 0 }))
+      await go($, LAPTOP.has(now.phase) ? 'rest' : 'done', await $.clock.now(), 0)
     })()
   })
 }
@@ -162,7 +311,7 @@ export const register: Register = on => {
   // `/mascot off` hides him everywhere until `/mascot on` (remembered across
   // sessions); the pane's × hides him only in this session.
   on('session.start', async ($, e, next) => {
-    await update($, state, now => ({ ...now, phase: 'sleep' as Phase, since: 0, prev: null }))
+    await update($, state, now => ({ ...now, phase: 'sleep' as Phase, since: 0, agents: 0, intro: false, prev: null }))
     await $.command.register({
       name: 'mascot',
       description: 'Show or hide the Clawd pane (/mascot on, /mascot off, /mascot help)',
@@ -212,18 +361,48 @@ export const register: Register = on => {
       pending = false
       await welcome($)
     }
-    // Claude's own turn or a subagent's: either way Clawd is at work.
-    if (e.agentId === undefined) mainBusy = true
     settle?.cancel()
     settle = undefined
-    const now = await read($, state)
-    if (now.phase !== 'work') await go($, 'work', await $.clock.now())
+    if (e.agentId === undefined) {
+      // Claude's own turn: he thinks until the first tool call.
+      mainBusy = true
+      const now = await read($, state)
+      if (!LAPTOP.has(now.phase) || now.agents === 0) await show($, 'think')
+    } else {
+      // A subagent's: one more small Clawd.
+      await countAgents($)
+    }
 
     return next(e)
   })
 
+  on('tool.call', async ($, e, next) => {
+    if (e.agentId === undefined) {
+      const pose = poseFor(e.tool)
+      // Spawning or waiting on subagents: he types, they type beside him.
+      if (pose === 'work' && /^(Agent|Task|Workflow)$/.test(e.tool)) await countAgents($)
+      if (pose !== undefined) await show($, pose)
+    }
+    const ran = await next(e)
+    if (e.agentId === undefined) {
+      if (ran.isError === true && poseFor(e.tool) !== undefined) await failed($)
+      else if (/^(Agent|Task|Workflow)$/.test(e.tool)) await countAgents($)
+    }
+
+    return ran
+  })
+
+  // A call that waits for a person's yes: he waves.
+  on('tool.check', async ($, e, next) => {
+    const verdict = await next(e)
+    if (e.agentId === undefined && verdict.decision === 'ask' && e.tool_use_id !== undefined) await show($, 'ask')
+
+    return verdict
+  })
+
   on('turn.complete', async ($, e, next) => {
     if (e.agentId === undefined) mainBusy = false
+    else await countAgents($)
     settleSoon($)
 
     return next(e)
@@ -236,7 +415,7 @@ export const register: Register = on => {
     if (e.surface === 'terminal') {
       return (
         <Box flexDirection="column">
-          <Text dimColor={now.phase !== 'work'}>{label[now.phase]}</Text>
+          <Text dimColor={!LAPTOP.has(now.phase)}>{label[now.phase]}</Text>
         </Box>
       )
     }

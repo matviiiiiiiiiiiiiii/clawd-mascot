@@ -2,8 +2,16 @@
 
 A Claude Code mod that keeps a little pixel Clawd in a side pane.
 
-- **While Claude works**, he pulls out a laptop, sits down and codes.
-- **When Claude is done**, he puts the laptop away and falls asleep, with Zs floating over his head.
+- **While Claude works**, he shows what Claude is doing right now:
+  - thinking: dots over his head
+  - reading files: a sheet of paper, his eyes running along the lines
+  - writing code: a laptop
+  - running commands: the laptop, with a terminal window over it
+  - on the web: a magnifying glass
+  - waiting for you: he waves, with a "?" over his head
+  - a step that failed: he jumps, with a "!" over his head
+  - subagents: one small Clawd typing with him for each that runs (three drawn, then "+N")
+- **When Claude is done**, he puts the laptop away, jumps for joy and falls asleep, with Zs floating over his head.
 
 He is drawn in vector pixel art, whole pixels only, and stands on the bottom edge of the pane.
 
