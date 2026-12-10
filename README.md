@@ -10,7 +10,7 @@ A Claude Code mod that keeps a little pixel Clawd in a side pane.
   - on the web: a magnifying glass
   - waiting for you: he waves, with a "?" over his head
   - a step that failed: he jumps, with a "!" over his head
-  - subagents: one small Clawd typing with him for each that runs (three drawn, then "+N")
+  - subagents: a small Clawd for each that runs, beside him whatever he is doing, each showing what its own subagent does (three drawn, then "+N")
 - **When Claude is done**, he puts the laptop away, jumps for joy and falls asleep, with Zs floating over his head.
 
 He is drawn in vector pixel art, whole pixels only, and stands on the bottom edge of the pane.

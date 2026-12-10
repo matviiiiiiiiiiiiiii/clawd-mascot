@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { CoreEngineInterface, Register, Timer } from 'claude-code'
 
-import type { MascotState, Phase, Shown } from '../types'
+import type { MascotState, Mini, MiniPose, Phase, Shown } from '../types'
 import { H, SLEEP, W, WORK } from './art'
 import * as P from './poses'
 
@@ -23,8 +23,8 @@ const CHROME_ROWS = 6
 
 const state = atom(
   { plugin: 'mascot', key: 'state' } as const,
-  { phase: 'sleep', since: 0, agents: 0, intro: false, prev: null } as MascotState,
-  { shape: 'mascot-6' },
+  { phase: 'sleep', since: 0, agents: 0, minis: [], intro: false, prev: null } as MascotState,
+  { shape: 'mascot-7' },
 )
 
 // Pending "put the laptop away"; a new turn cancels it.
@@ -32,26 +32,37 @@ let settle: Timer | undefined
 
 const LAPTOP: ReadonlySet<Phase> = new Set<Phase>(['work', 'bash'])
 
-const typing = (agents: number, intro: boolean): string => {
-  if (agents <= 0) return intro ? WORK : P.TYPING
-  const n = Math.min(agents, 3)
-  const base =
-    n === 1 ? (intro ? P.AGENTS_IN : P.AGENTS) : n === 2 ? (intro ? P.AGENTS2_IN : P.AGENTS2) : intro ? P.AGENTS3_IN : P.AGENTS3
-  const badge = P.BADGES[String(Math.min(agents, 12))]
+// Laid over whatever Clawd does: a small Clawd per subagent at the right,
+// each standing on the head of the one below (it moves with that one's
+// head, frame by frame), each in its own subagent's pose; past three, "+N".
+const SHOWN_MINIS = 3
+const tower = (poses: MiniPose[]): string => {
+  const [pose, ...rest] = poses
+  if (pose === undefined) return ''
+  const head = P.HEADS[pose]
+  const up = rest.length > 0 && head !== undefined ? `<g transform="translate(0 ${head[0]})">${head[1]}${tower(rest)}</g>` : ''
 
-  return badge === undefined ? base : base.replace('</svg>', `${badge}</svg>`)
+  return (P.MINIS[pose] ?? '') + up
+}
+const overlay = (shown: Shown): string => {
+  const minis: MiniPose[] = shown.minis.slice(0, SHOWN_MINIS).map(m => m.pose)
+  while (minis.length < Math.min(shown.agents, SHOWN_MINIS)) minis.push('work')
+
+  return tower(minis) + (P.BADGES[String(Math.min(shown.agents, 12))] ?? '')
 }
 
-const clip = (shown: Shown): string => {
+const own = (shown: Shown): string => {
+  const crowded = shown.agents > 0
   switch (shown.phase) {
     case 'work':
-      return typing(shown.agents, shown.intro)
+      return shown.intro ? WORK : P.TYPING
     case 'bash':
       return shown.intro ? P.BASH_IN : P.BASH
     case 'read':
       return P.READ
     case 'web':
-      return P.WEB
+      // Held out to the side, the lens would sweep through the small ones.
+      return crowded ? P.WEB_NEAR : P.WEB
     case 'think':
       return P.THINK
     case 'ask':
@@ -66,6 +77,20 @@ const clip = (shown: Shown): string => {
     default:
       return SLEEP
   }
+}
+
+// Facing us, his arm reaches where a small one's laptop is: with small ones
+// beside him he steps this many cells to the left. Side-on he already fits.
+const MAKE_ROOM = 3
+
+const clip = (shown: Shown): string => {
+  const base = own(shown)
+  if (shown.agents <= 0 || shown.phase === 'sleep' || shown.phase === 'rest' || shown.phase === 'done') return base
+  const open = base.indexOf('>') + 1
+  const body = base.slice(open, -'</svg>'.length)
+  const moved = LAPTOP.has(shown.phase) ? body : `<g transform="translate(${-MAKE_ROOM} 0)">${body}</g>`
+
+  return `${base.slice(0, open)}${moved}${overlay(shown)}</svg>`
 }
 
 const label: Record<Phase, string> = {
@@ -98,13 +123,28 @@ const poseFor = (tool: string): Phase | undefined => {
 // Switch phase. One clip at a time: both are transparent, so keeping the
 // old one under the new one showed two of him at once. The laptop comes out
 // only when the phase before had none.
-const go = async ($: Pick<CoreEngineInterface, 'state'>, phase: Phase, at: number, agents?: number) => {
+const go = async ($: Pick<CoreEngineInterface, 'state'>, phase: Phase, at: number) => {
   await update($, state, now => {
-    const n = agents ?? now.agents
-    if (now.phase === phase && now.agents === n) return now
-    const intro = LAPTOP.has(phase) && (now.phase === phase ? now.intro : !LAPTOP.has(now.phase))
+    if (now.phase === phase) return now
+    const intro = LAPTOP.has(phase) && !LAPTOP.has(now.phase)
 
-    return { ...now, phase, since: now.phase === phase ? now.since : at, agents: n, intro, prev: null }
+    return { ...now, phase, since: at, intro, prev: null }
+  })
+}
+
+// The laptop comes out once: a redraw for the small ones after that must not
+// take it out again (WORK's own intro is 1270 ms).
+const INTRO_MS = 1300
+
+const setMinis = async ($: Pick<CoreEngineInterface, 'state' | 'clock'>, fn: (minis: Mini[], agents: number) => [Mini[], number]) => {
+  const at = await $.clock.now()
+  await update($, state, now => {
+    const [minis, agents] = fn(now.minis, now.agents)
+    const same =
+      agents === now.agents && minis.length === now.minis.length && minis.every((m, i) => m.id === now.minis[i]?.id && m.pose === now.minis[i]?.pose)
+    if (same) return now
+
+    return { ...now, minis, agents, intro: now.intro && at - now.since < INTRO_MS }
   })
 }
 
@@ -267,13 +307,42 @@ const failed = async ($: Engine) => {
   })
 }
 
-// The small ones: as many as subagents run, shown while he types.
+// The small ones: one per running subagent, in the order they started; a
+// new one starts out thinking.
+const runningIds = async ($: Pick<CoreEngineInterface, 'agent'>) => {
+  const agents = await $.agent.list().catch(() => [])
+
+  return agents.filter(a => a.status === 'running').map(a => a.id)
+}
 const countAgents = async ($: Engine) => {
-  const n = await agentsRunning($)
-  const now = await read($, state)
-  if (n === now.agents) return
-  if (n > 0 && !LAPTOP.has(now.phase)) await go($, 'work', await $.clock.now(), n)
-  else await update($, state, s => (s.agents === n ? s : { ...s, agents: n }))
+  const ids = await runningIds($)
+  await setMinis($, minis => {
+    const kept = minis.filter(m => ids.includes(m.id))
+    const added = ids.filter(id => !kept.some(m => m.id === id)).map(id => ({ id, pose: 'think' as MiniPose }))
+
+    return [[...kept, ...added], ids.length]
+  })
+}
+const miniPose = async ($: Engine, id: string, pose: MiniPose) => {
+  await setMinis($, (minis, agents) => {
+    const has = minis.some(m => m.id === id)
+    const next = has ? minis.map(m => (m.id === id ? { ...m, pose } : m)) : [...minis, { id, pose }]
+
+    return [next, Math.max(agents, next.length)]
+  })
+}
+// A subagent's failed call: its small one shows "!", then goes back.
+const miniOops = new Map<string, Timer>()
+const miniFailed = async ($: Engine, id: string, back: MiniPose) => {
+  miniOops.get(id)?.cancel()
+  await miniPose($, id, 'error')
+  miniOops.set(
+    id,
+    $.clock.after(ERROR_MS, () => {
+      miniOops.delete(id)
+      void miniPose($, id, back)
+    }),
+  )
 }
 
 const settleSoon = ($: Engine) => {
@@ -283,7 +352,9 @@ const settleSoon = ($: Engine) => {
     void (async () => {
       if (mainBusy) return
       if ((await agentsRunning($)) > 0) {
+        // Claude waits on its subagents: he keeps typing with them.
         await countAgents($)
+        await show($, 'work')
         settleSoon($)
 
         return
@@ -296,8 +367,8 @@ const settleSoon = ($: Engine) => {
       queue = []
       const now = await read($, state)
       if (now.phase === 'sleep' || now.phase === 'rest' || now.phase === 'done') return
-      await update($, state, s => ({ ...s, agents: 0 }))
-      await go($, LAPTOP.has(now.phase) ? 'rest' : 'done', await $.clock.now(), 0)
+      await update($, state, s => ({ ...s, agents: 0, minis: [] }))
+      await go($, LAPTOP.has(now.phase) ? 'rest' : 'done', await $.clock.now())
     })()
   })
 }
@@ -311,7 +382,7 @@ export const register: Register = on => {
   // `/mascot off` hides him everywhere until `/mascot on` (remembered across
   // sessions); the pane's × hides him only in this session.
   on('session.start', async ($, e, next) => {
-    await update($, state, now => ({ ...now, phase: 'sleep' as Phase, since: 0, agents: 0, intro: false, prev: null }))
+    await update($, state, now => ({ ...now, phase: 'sleep' as Phase, since: 0, agents: 0, minis: [], intro: false, prev: null }))
     await $.command.register({
       name: 'mascot',
       description: 'Show or hide the Clawd pane (/mascot on, /mascot off, /mascot help)',
@@ -366,28 +437,32 @@ export const register: Register = on => {
     if (e.agentId === undefined) {
       // Claude's own turn: he thinks until the first tool call.
       mainBusy = true
-      const now = await read($, state)
-      if (!LAPTOP.has(now.phase) || now.agents === 0) await show($, 'think')
+      await show($, 'think')
     } else {
-      // A subagent's: one more small Clawd.
+      // A subagent's: one more small Clawd, thinking first.
       await countAgents($)
+      await miniPose($, e.agentId, 'think')
     }
 
     return next(e)
   })
 
   on('tool.call', async ($, e, next) => {
-    if (e.agentId === undefined) {
-      const pose = poseFor(e.tool)
-      // Spawning or waiting on subagents: he types, they type beside him.
-      if (pose === 'work' && /^(Agent|Task|Workflow)$/.test(e.tool)) await countAgents($)
+    const pose = poseFor(e.tool)
+    const agent = e.agentId
+    if (agent === undefined) {
+      // Spawning or waiting on subagents: the small ones appear as they start.
+      if (/^(Agent|Task|Workflow)$/.test(e.tool)) await countAgents($)
       if (pose !== undefined) await show($, pose)
+    } else if (pose !== undefined && pose !== 'ask') {
+      // A subagent's call: its own small Clawd shows it.
+      await miniPose($, agent, pose as MiniPose)
     }
     const ran = await next(e)
-    if (e.agentId === undefined) {
-      if (ran.isError === true && poseFor(e.tool) !== undefined) await failed($)
-      else if (/^(Agent|Task|Workflow)$/.test(e.tool)) await countAgents($)
-    }
+    if (pose !== undefined && ran.isError === true) {
+      if (agent === undefined) await failed($)
+      else await miniFailed($, agent, pose as MiniPose)
+    } else if (agent === undefined && /^(Agent|Task|Workflow)$/.test(e.tool)) await countAgents($)
 
     return ran
   })
@@ -401,8 +476,14 @@ export const register: Register = on => {
   })
 
   on('turn.complete', async ($, e, next) => {
-    if (e.agentId === undefined) mainBusy = false
-    else await countAgents($)
+    const agent = e.agentId
+    if (agent === undefined) mainBusy = false
+    else {
+      // That subagent is done: its small Clawd goes.
+      miniOops.get(agent)?.cancel()
+      miniOops.delete(agent)
+      await setMinis($, (minis, agents) => [minis.filter(m => m.id !== agent), Math.max(0, agents - 1)])
+    }
     settleSoon($)
 
     return next(e)

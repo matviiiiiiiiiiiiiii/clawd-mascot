@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-import { AGENTS3_IN, BADGES } from './poses'
+import { BADGES, HEADS, MINIS, READ } from './poses'
 
 const start = { cwd: '/', surface: 'desktop', isInteractive: true } as const
 const PANE = {
@@ -81,9 +81,9 @@ test('Clawd shows what Claude is doing: thinks, reads, the terminal, an error, d
   expect(await phase()).toBe('putting the laptop away')
 })
 
-test('one small Clawd per running subagent', async ($, on) => {
+test('one small Clawd per subagent, each doing what its subagent does, whatever Clawd does', async ($, on) => {
   const clock = mock.clock(on)
-  let running = 0
+  let running: string[] = []
   mock.store(on, { 'welcomed-4': true })
   mock.session(on)
   on('command.register', () => ({ value: { command: 'mascot' } }))
@@ -92,10 +92,9 @@ test('one small Clawd per running subagent', async ($, on) => {
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('turn.complete', () => ({ text: '' }))
+  on('tool.call', () => ({ result: {}, text: 'ok' }) as never)
   on('agent.list', () => ({
-    value: Array.from({ length: running }, (_, i) => ({
-      id: `a${i}`, description: 'x', type: 'general-purpose', status: 'running', kind: 'local_agent',
-    })),
+    value: running.map(id => ({ id, description: 'x', type: 'general-purpose', status: 'running', kind: 'local_agent' })),
   }) as never)
 
   const svg = async () => {
@@ -105,12 +104,34 @@ test('one small Clawd per running subagent', async ($, on) => {
 
     return source ?? ''
   }
+  // Each one stands on the head of the one below.
+  const stack = (...poses: string[]): string => {
+    const [p, ...rest] = poses
+    if (p === undefined) return ''
+    const up = rest.length > 0 ? `<g transform="translate(0 ${HEADS[p]![0]})">${HEADS[p]![1]}${stack(...rest)}</g>` : ''
+
+    return MINIS[p] + up
+  }
 
   await $.session.start(start)
   await $.turn.start({ text: 'go', turnId: 't1' })
-  running = 5
-  for (let i = 0; i < 5; i++) await $.turn.start({ text: 'sub', turnId: `s${i}`, agentId: `a${i}` })
+  running = ['a0', 'a1', 'a2', 'a3', 'a4']
+  for (const id of running) await $.turn.start({ text: 'sub', turnId: `s-${id}`, agentId: id })
+  await $.tool.call({ tool: 'Read', file_path: '/a', agentId: 'a0' } as never)
+  await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'a1' } as never)
+  await $.tool.call({ tool: 'WebSearch', query: 'x', agentId: 'a2' } as never)
+  // Clawd himself reads; the three small ones read, use the terminal, search; "+2".
   await clock.advance(100)
-  // He takes the laptop out; three small ones drawn, and "+2" for the other two.
-  expect(await svg()).toBe(AGENTS3_IN.replace('</svg>', `${BADGES['5']}</svg>`))
+  await $.tool.call({ tool: 'Read', file_path: '/b' } as never)
+  const beside = (minis: string) => {
+    const open = READ.indexOf('>') + 1
+    // Facing us, he steps aside to make room for them.
+    return `${READ.slice(0, open)}<g transform="translate(-3 0)">${READ.slice(open, -6)}</g>${minis}</svg>`
+  }
+  expect(await svg()).toBe(beside(`${stack('read', 'bash', 'web')}${BADGES['5']}`))
+
+  // The second one is done: the others move down, and one of the two waiting shows.
+  running = ['a0', 'a2', 'a3', 'a4']
+  await $.turn.complete({ turnId: 's-a1', reason: 'answer', agentId: 'a1' } as never)
+  expect(await svg()).toBe(beside(`${stack('read', 'web', 'think')}${BADGES['4']}`))
 })
